@@ -244,3 +244,28 @@ Local only: `guard.mjs` refuses any host other than 127.0.0.1 / localhost, and `
 ```bash
 node scripts/local-seed/seed.mjs
 ```
+
+## Demo: "infinite recursion detected in policy for relation"
+
+`demo-rls-recursion.mjs` reproduces this common Supabase error (`42P17`) and fixes it.
+
+- **Cause**: a policy on a table runs a subquery on the same table (for example, "can this user read the row? check their role in this table"). Reading the table inside the policy applies the policy again, so Postgres stops with an error.
+- **Fix**: move the role check into a `security definer` function. It runs as its owner (here `postgres`, which also owns the table), so RLS is not applied inside it and the loop is gone.
+- **Not a fix**: disabling RLS also makes the error go away, but then every signed-in user with `select` on the table reads every row. The script shows client-a reading all 3 rows, then enables RLS again.
+- **Positive control**: the script puts the broken policy back, checks that the error returns, and restores the fix.
+
+```bash
+node scripts/local-seed/demo-rls-recursion.mjs
+```
+
+It creates a temporary table `public.demo_recursion_profiles` and a function `public.demo_is_admin()`, and signs in as the seed admin, client-a and client-b with supabase-js (anon key). The result table is printed and written to `scripts/local-seed/reports/demo-rls-recursion-latest.md` (git-ignored). The policy, function and table are dropped in a `finally` block, even if a step fails. The script exits with code 1 if any step gives an unexpected result. Run the seed first. It does not touch the real `public.profiles` table and adds no migration.
+
+Local only: `guard.mjs` refuses any host other than 127.0.0.1 / localhost, and `.env.local` is never read. It never touches production.
+
+### Be careful with `security definer`
+
+A `security definer` function bypasses the caller's RLS, so keep it small and locked down:
+
+- Add `set search_path = ''` and write every object with its schema (`public.…`, `auth.uid()`), so a caller cannot swap in their own objects.
+- Grant `execute` only to the roles that need it. Revoke it from `public` and `anon`, then grant it to `authenticated`. Supabase's default privileges also give `service_role` execute on new functions; revoke that too if nothing needs it (the demo leaves it).
+- Answer only about the caller (`auth.uid()`). A function in an exposed schema can also be called through the API as an RPC.
