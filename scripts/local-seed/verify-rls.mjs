@@ -82,19 +82,24 @@ const EXPECTED_SERVICE_ROLE_PRIVILEGES = deepFreeze({
 // rollback で終わるトランザクションの中で作った使い捨てのものに、実際に付く権限の両方を見る
 // 表示では postgres を owner と書く（ローカルの DB のパスワードが「postgres」なので、
 // redact() が「postgres」の文字を [redacted] に置き換えてしまうため）
+// 期待値はローカルでも本番でも同じ終わりの形（0011_verify.sql の [POST] / [PROBE] と同じ）。
+// 元の形はローカルと本番で違うので、postgres 自身の項目は見ず、postgres 以外の grantee が無いことを見る
 const DEFAULT_ACL_OWNER = "postgres"; // 0011 の FOR ROLE
 const EXPECTED_POSTGRES_DEFAULT_ACL = deepFreeze({
-  "public / tables": "owner=arwdDxtm, service_role=arwd",
-  "public / sequences": "owner=rwU, service_role=rwU",
-  "public / functions": "owner=X, service_role=X",
-  "all schemas": "functions: owner=X", // 関数の PUBLIC の EXECUTE を外した行（(b)）
+  "public / tables": "none", // postgres 以外の grantee
+  "public / sequences": "none",
+  "public / functions": "none",
+  "all schemas": "none", // 全スキーマ共通の行は作らない（schema なしの revoke は 0011 に入れていない）
 });
 const SEQUENCE_PRIVILEGES = ["USAGE", "SELECT", "UPDATE"];
+// 表・シーケンスは実際の権限（has_*_privilege）、関数は proacl に明示で付いた項目
+// （関数は PUBLIC 経由で 3 つの role とも呼べる。0011 の限界なので、PUBLIC の EXECUTE も期待値に書く）
 const EXPECTED_NEW_OBJECT_PRIVILEGES = deepFreeze({
-  table: { anon: [], authenticated: [], service_role: ["SELECT", "INSERT", "UPDATE", "DELETE"] },
-  sequence: { anon: [], authenticated: [], service_role: ["USAGE", "SELECT", "UPDATE"] },
-  function: { anon: [], authenticated: [], service_role: ["EXECUTE"] },
+  table: { anon: [], authenticated: [], service_role: [] },
+  sequence: { anon: [], authenticated: [], service_role: [] },
+  function: { anon: [], authenticated: [], service_role: [] },
 });
+const EXPECTED_NEW_FUNCTION_PUBLIC_ACL = deepFreeze(["EXECUTE"]);
 
 // ---------- RAG（0007） ----------
 // match_project_chunks の EXECUTE は authenticated だけ（service_role で呼ぶと RLS を通らず全社の行が返るため）
@@ -1582,26 +1587,37 @@ const POSTGRES_DEFAULT_ACL_SQL = `
               else 'public / ' || case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences'
                                                        when 'f' then 'functions' else d.defaclobjtype::text end
          end as entry,
+         -- public の行は postgres 以外の grantee だけ、全スキーマ共通の行は全部（PUBLIC は PUBLIC= と書く）
          case when d.defaclnamespace = 0
               then (case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences'
                                          when 'f' then 'functions' else d.defaclobjtype::text end) || ': '
               else '' end
-           || (select string_agg(x.item, ', ' order by x.item collate "C")
-               from (select regexp_replace(split_part(a::text, '/', 1), '^postgres=', 'owner=') as item
-                     from unnest(d.defaclacl) a) x) as acl
+           || coalesce((select string_agg(x.item, ', ' order by x.item collate "C")
+               from (select regexp_replace(regexp_replace(split_part(a::text, '/', 1), '^postgres=', 'owner='),
+                                           '^=', 'PUBLIC=') as item
+                     from unnest(d.defaclacl) a
+                     where d.defaclnamespace = 0 or split_part(a::text, '=', 1) <> 'postgres') x), 'none') as acl
   from pg_default_acl d
   where d.defaclrole = 'postgres'::regrole
     and (d.defaclnamespace = 0 or d.defaclnamespace = 'public'::regnamespace)`;
 
+// 表・シーケンス：実際の権限（PUBLIC 経由も含む）
 const NEW_OBJECT_PRIVILEGES_SQL = `
   select r.role, p.privilege,
          case $1::text
            when 'table' then has_table_privilege(r.role::name, $2::text, p.privilege)
-           when 'sequence' then has_sequence_privilege(r.role::name, $2::text, p.privilege)
-           else has_function_privilege(r.role::name, $2::text, p.privilege)
+           else has_sequence_privilege(r.role::name, $2::text, p.privilege)
          end as granted
   from unnest($3::text[]) as r(role)
   cross join unnest($4::text[]) as p(privilege)`;
+
+// 関数：proacl に明示で付いた項目（grantee が PUBLIC なら role は 'PUBLIC'）
+const NEW_FUNCTION_ACL_SQL = `
+  select case when e.grantee = 0 then 'PUBLIC' else pg_get_userbyid(e.grantee) end as role,
+         e.privilege_type as privilege, true as granted
+  from pg_proc p
+  cross join lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) e
+  where p.oid = $1::text::regprocedure`;
 
 async function runDefaultPrivileges() {
   const roles = Object.keys(EXPECTED_NEW_OBJECT_PRIVILEGES.table);
@@ -1625,24 +1641,37 @@ async function runDefaultPrivileges() {
       const { rows: [s] } = await client.query(
         "select pg_get_serial_sequence('public._verify_rls_default_s', 'id') as seq");
 
+      const fn = "public._verify_rls_default_f()";
       const targets = [
         ["table", "public._verify_rls_default_t", TABLE_PRIVILEGES],
         ["sequence", s.seq, SEQUENCE_PRIVILEGES],
-        ["function", "public._verify_rls_default_f()", ["EXECUTE"]],
+        ["function", fn, ["EXECUTE"]],
       ];
+      const recordDiff = (group, label, expected, actual) => {
+        const { extra, missing } = diffColumns(expected, actual);
+        const diffText = [
+          extra.length ? `extra (should not be granted by default): ${extra.join(", ")}` : "",
+          missing.length ? `missing: ${missing.join(", ")}` : "",
+        ].filter(Boolean).join(" | ");
+        record(group, label, listText(expected), diffText || `match (${actual.length} privileges)`, !diffText);
+      };
       for (const [kind, name, privileges] of targets) {
-        const { rows } = await client.query(NEW_OBJECT_PRIVILEGES_SQL, [kind, name, roles, privileges]);
+        const { rows } = kind === "function"
+          ? await client.query(NEW_FUNCTION_ACL_SQL, [name])
+          : await client.query(NEW_OBJECT_PRIVILEGES_SQL, [kind, name, roles, privileges]);
+        const label = kind === "function"
+          ? "[default] new function in public: explicit proacl entry (rolled back)"
+          : `[default] new ${kind} in public (of ${privileges.length} checked, rolled back)`;
         for (const roleName of roles) {
-          const expected = EXPECTED_NEW_OBJECT_PRIVILEGES[kind][roleName];
           const actual = rows.filter((r) => r.role === roleName && r.granted).map((r) => r.privilege);
-          const { extra, missing } = diffColumns(expected, actual);
-          const diffText = [
-            extra.length ? `extra (should not be granted by default): ${extra.join(", ")}` : "",
-            missing.length ? `missing: ${missing.join(", ")}` : "",
-          ].filter(Boolean).join(" | ");
-          record(`grants:${roleName}`,
-            `[default] new ${kind} in public (of ${privileges.length} checked, rolled back)`,
-            listText(expected), diffText || `match (${actual.length} privileges)`, !diffText);
+          recordDiff(`grants:${roleName}`, label, EXPECTED_NEW_OBJECT_PRIVILEGES[kind][roleName], actual);
+        }
+        if (kind === "function") {
+          // 0011 の限界：PUBLIC の EXECUTE は残る（anon・authenticated も PUBLIC 経由で呼べる）
+          const actual = rows.filter((r) => r.role === "PUBLIC").map((r) => r.privilege);
+          recordDiff("grants:default",
+            "[default] new function in public: PUBLIC keeps EXECUTE (known limit of 0011, rolled back)",
+            EXPECTED_NEW_FUNCTION_PUBLIC_ACL, actual);
         }
       }
     });
