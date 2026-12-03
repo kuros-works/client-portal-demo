@@ -76,6 +76,26 @@ const EXPECTED_SERVICE_ROLE_PRIVILEGES = deepFreeze({
   project_file_ingests: ["SELECT", "INSERT", "UPDATE", "DELETE"],
 });
 
+// ---------- default privileges（0011） ----------
+// postgres が public に作る、これからの表・シーケンス・関数に付く権限。
+// pg_default_acl の postgres の行（grantee=権限の文字。aclitem の / より前を名前順）と、
+// rollback で終わるトランザクションの中で作った使い捨てのものに、実際に付く権限の両方を見る
+// 表示では postgres を owner と書く（ローカルの DB のパスワードが「postgres」なので、
+// redact() が「postgres」の文字を [redacted] に置き換えてしまうため）
+const DEFAULT_ACL_OWNER = "postgres"; // 0011 の FOR ROLE
+const EXPECTED_POSTGRES_DEFAULT_ACL = deepFreeze({
+  "public / tables": "owner=arwdDxtm, service_role=arwd",
+  "public / sequences": "owner=rwU, service_role=rwU",
+  "public / functions": "owner=X, service_role=X",
+  "all schemas": "functions: owner=X", // 関数の PUBLIC の EXECUTE を外した行（(b)）
+});
+const SEQUENCE_PRIVILEGES = ["USAGE", "SELECT", "UPDATE"];
+const EXPECTED_NEW_OBJECT_PRIVILEGES = deepFreeze({
+  table: { anon: [], authenticated: [], service_role: ["SELECT", "INSERT", "UPDATE", "DELETE"] },
+  sequence: { anon: [], authenticated: [], service_role: ["USAGE", "SELECT", "UPDATE"] },
+  function: { anon: [], authenticated: [], service_role: ["EXECUTE"] },
+});
+
 // ---------- RAG（0007） ----------
 // match_project_chunks の EXECUTE は authenticated だけ（service_role で呼ぶと RLS を通らず全社の行が返るため）
 const RAG_RPC = "match_project_chunks";
@@ -1555,6 +1575,83 @@ async function runQuotaTablePrivileges() {
   }
 }
 
+// 5. default privileges（0011）：postgres がこれから public に作るものの権限
+//    rollback で終わるトランザクションの中で、使い捨ての表・identity シーケンス・関数を作って確かめる（何も残らない）
+const POSTGRES_DEFAULT_ACL_SQL = `
+  select case when d.defaclnamespace = 0 then 'all schemas'
+              else 'public / ' || case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences'
+                                                       when 'f' then 'functions' else d.defaclobjtype::text end
+         end as entry,
+         case when d.defaclnamespace = 0
+              then (case d.defaclobjtype when 'r' then 'tables' when 'S' then 'sequences'
+                                         when 'f' then 'functions' else d.defaclobjtype::text end) || ': '
+              else '' end
+           || (select string_agg(x.item, ', ' order by x.item collate "C")
+               from (select regexp_replace(split_part(a::text, '/', 1), '^postgres=', 'owner=') as item
+                     from unnest(d.defaclacl) a) x) as acl
+  from pg_default_acl d
+  where d.defaclrole = 'postgres'::regrole
+    and (d.defaclnamespace = 0 or d.defaclnamespace = 'public'::regnamespace)`;
+
+const NEW_OBJECT_PRIVILEGES_SQL = `
+  select r.role, p.privilege,
+         case $1::text
+           when 'table' then has_table_privilege(r.role::name, $2::text, p.privilege)
+           when 'sequence' then has_sequence_privilege(r.role::name, $2::text, p.privilege)
+           else has_function_privilege(r.role::name, $2::text, p.privilege)
+         end as granted
+  from unnest($3::text[]) as r(role)
+  cross join unnest($4::text[]) as p(privilege)`;
+
+async function runDefaultPrivileges() {
+  const roles = Object.keys(EXPECTED_NEW_OBJECT_PRIVILEGES.table);
+  try {
+    await inRolledBackTransaction(async (client) => {
+      // default privileges は「作った role」ごとなので、postgres でつないでいることが前提
+      const { rows: [who] } = await client.query("select current_user::text as u");
+      const isOwner = who.u === DEFAULT_ACL_OWNER;
+      record("grants:default", "connected as the owner role of 0011 (objects are created by it)",
+        "owner role", isOwner ? "owner role" : "a different role", isOwner);
+
+      const { rows: acl } = await client.query(POSTGRES_DEFAULT_ACL_SQL);
+      for (const [entry, expected] of Object.entries(EXPECTED_POSTGRES_DEFAULT_ACL)) {
+        const actual = acl.filter((r) => r.entry === entry).map((r) => r.acl).join("; ") || "none";
+        record("grants:default", `pg_default_acl owner / ${entry}`, expected, actual, actual === expected);
+      }
+
+      await client.query("create table public._verify_rls_default_t (id int)");
+      await client.query("create table public._verify_rls_default_s (id int generated always as identity)");
+      await client.query("create function public._verify_rls_default_f() returns int language sql as 'select 1'");
+      const { rows: [s] } = await client.query(
+        "select pg_get_serial_sequence('public._verify_rls_default_s', 'id') as seq");
+
+      const targets = [
+        ["table", "public._verify_rls_default_t", TABLE_PRIVILEGES],
+        ["sequence", s.seq, SEQUENCE_PRIVILEGES],
+        ["function", "public._verify_rls_default_f()", ["EXECUTE"]],
+      ];
+      for (const [kind, name, privileges] of targets) {
+        const { rows } = await client.query(NEW_OBJECT_PRIVILEGES_SQL, [kind, name, roles, privileges]);
+        for (const roleName of roles) {
+          const expected = EXPECTED_NEW_OBJECT_PRIVILEGES[kind][roleName];
+          const actual = rows.filter((r) => r.role === roleName && r.granted).map((r) => r.privilege);
+          const { extra, missing } = diffColumns(expected, actual);
+          const diffText = [
+            extra.length ? `extra (should not be granted by default): ${extra.join(", ")}` : "",
+            missing.length ? `missing: ${missing.join(", ")}` : "",
+          ].filter(Boolean).join(" | ");
+          record(`grants:${roleName}`,
+            `[default] new ${kind} in public (of ${privileges.length} checked, rolled back)`,
+            listText(expected), diffText || `match (${actual.length} privileges)`, !diffText);
+        }
+      }
+    });
+  } catch (e) {
+    record("grants:default", "check default privileges (local Postgres, rolled back)", "query succeeds",
+      `error: ${String(e.message).slice(0, 70)}`, false);
+  }
+}
+
 // --positive-control[=table.column]：期待値の写しから 1 列を抜き、存在しない列を 1 つ足して、
 // 列の確認が FAIL を出せることを確かめる。本物の期待値（EXPECTED_READABLE_COLUMNS）は変えない
 function parseControlArg(argv) {
@@ -1712,6 +1809,7 @@ async function main() {
   await runServiceRolePrivileges();
   await runQuotaTablePrivileges();
   await runFunctionPrivileges();
+  await runDefaultPrivileges();
   await runRpcList();
   await runCleanupCheck(initial);
 
