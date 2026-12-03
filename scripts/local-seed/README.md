@@ -84,7 +84,7 @@ node scripts/local-seed/verify-rls.mjs
 - FAIL が出ても、RLS や migrations は直さない。報告だけ。
 - 結果は `scripts/local-seed/reports/verify-rls-latest.md` に保存される（git 無視。キー・パスワード・トークンは書かない）。
 - 終了コードは、FAIL があれば 1。
-- 全部で 467 checks（0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
+- 全部で 482 checks（0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
 
 ### RAG（0007）の確認
 
@@ -122,6 +122,26 @@ node scripts/local-seed/verify-rls.mjs
 - 管理者：その実体を download できる（1 件）
 - 実体は finally で消し、消えたことを確かめる（1 件）。失敗しても、最後の掃除（probePaths）で消え、既存の bucket file count はそのまま通る
 - 0010_rollback.sql で戻すと、お客様の 6 件だけが FAIL になる（461 PASS / 6 FAIL。2026-11-23 に確認）
+
+### Default privileges (0011) (15 checks)
+
+On Supabase, new tables, sequences and functions that `postgres` creates in `public` get privileges for `anon`, `authenticated` and `service_role` by default. Migration 0011 removes those three roles from the `postgres` rows for `public` (tables, sequences, functions). Existing objects keep the grants set in 0004–0010. We still write per-table / per-function revoke and grant in every migration (two layers), and `service_role` now gets nothing by default either, so grant it what each new table needs.
+
+- **Local and production start from different defaults** (checked on 2026-12-04; production was only read in the SQL Editor). The `postgres` rows for `public`:
+  - local: tables give `anon` / `authenticated` / `service_role` everything (`arwdDxtm`), sequences `rwU`, functions `EXECUTE`
+  - production: tables give the three roles only `TRUNCATE`, `REFERENCES`, `TRIGGER`, `MAINTAIN` (`Dxtm`); sequences and functions list only `postgres`
+  - neither has an all-schemas row. 0011 revokes everything from the three roles, so both end in the same shape: no grantee other than `postgres` in those rows, and no all-schemas row. `supabase/sql/0011_verify.sql` `[POST]` / `[PROBE]` and these checks expect that shape; `[PRE]` only shows the current state. `0011_rollback.sql` has a `[LOCAL]` and a `[PRODUCTION]` section, one for each starting shape.
+- **Why `FOR ROLE postgres`**: default privileges are stored per creating role. Without `FOR ROLE`, the statement only changes the defaults of whoever runs it, so the `postgres` defaults could stay open.
+- **Known limit: functions keep `PUBLIC` execute**. Postgres grants `EXECUTE` on new functions to `PUBLIC` (every role), so `anon` / `authenticated` can still call a new function through `PUBLIC`. Keep revoking `execute ... from public, anon` per function.
+- **Why there is no schema-less `revoke execute on functions from public`**: the first version of 0011 had it. In production `postgres` owns some extensions (`pg_stat_statements`, `pgcrypto`, `uuid-ossp`) and has no row for the `extensions` schema, so an all-schemas revoke could make functions of extensions that `postgres` installs later uncallable from the app. Locally, extensions are owned by `supabase_admin`, so this did not show up.
+- **`supabase_admin` cannot be changed**: `postgres` is neither a superuser nor a member of `supabase_admin`, so `alter default privileges for role supabase_admin ...` fails with `42501 permission denied to change default privileges`. Objects created by `supabase_admin` still get the old defaults.
+- **How it is checked** (inside a transaction that always rolls back, so nothing is left):
+  - the connection runs as the owner role of 0011 (1 check)
+  - the `postgres` rows of `pg_default_acl` for public tables / sequences / functions have no grantee other than the owner, and there is no all-schemas row (4 checks). The report shows `postgres` as `owner`, because `redact()` would hide the word when the local DB password is `postgres`
+  - a throwaway table and identity sequence: `anon` / `authenticated` / `service_role` have no privileges (`has_*_privilege`, 6 checks)
+  - a throwaway function: its `proacl` has no entry for the three roles (3 checks), and `PUBLIC` keeps `EXECUTE` (the known limit, 1 check)
+- **Positive control**: after the `[LOCAL]` section of `supabase/sql/0011_rollback.sql`, 12 of the 15 checks FAIL (470 PASS / 12 FAIL, checked on 2026-12-04; the owner check, the all-schemas row and the `PUBLIC` check still PASS). Re-apply 0011 and they PASS again (482 PASS).
+- The same checks for the SQL Editor are in `supabase/sql/0011_verify.sql` (`[PRE]` / `[POST]` / `[PROBE]`).
 
 ### 列の読み取り（SELECT）の確認
 
@@ -267,5 +287,5 @@ Local only: `guard.mjs` refuses any host other than 127.0.0.1 / localhost, and `
 A `security definer` function bypasses the caller's RLS, so keep it small and locked down:
 
 - Add `set search_path = ''` and write every object with its schema (`public.…`, `auth.uid()`), so a caller cannot swap in their own objects.
-- Grant `execute` only to the roles that need it. Revoke it from `public` and `anon`, then grant it to `authenticated`. Supabase's default privileges also give `service_role` execute on new functions; revoke that too if nothing needs it (the demo leaves it).
+- Grant `execute` only to the roles that need it. Revoke it from `public` and `anon`, then grant it to `authenticated`. New functions also get `EXECUTE` for `PUBLIC` by default (0011 does not change that), and before 0011 the local defaults gave `service_role` execute too; revoke what nothing needs (the demo leaves `service_role`).
 - Answer only about the caller (`auth.uid()`). A function in an exposed schema can also be called through the API as an RPC.
