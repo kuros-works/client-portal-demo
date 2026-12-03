@@ -84,7 +84,7 @@ node scripts/local-seed/verify-rls.mjs
 - FAIL が出ても、RLS や migrations は直さない。報告だけ。
 - 結果は `scripts/local-seed/reports/verify-rls-latest.md` に保存される（git 無視。キー・パスワード・トークンは書かない）。
 - 終了コードは、FAIL があれば 1。
-- 全部で 467 checks（0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
+- 全部で 481 checks（0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
 
 ### RAG（0007）の確認
 
@@ -122,6 +122,20 @@ node scripts/local-seed/verify-rls.mjs
 - 管理者：その実体を download できる（1 件）
 - 実体は finally で消し、消えたことを確かめる（1 件）。失敗しても、最後の掃除（probePaths）で消え、既存の bucket file count はそのまま通る
 - 0010_rollback.sql で戻すと、お客様の 6 件だけが FAIL になる（461 PASS / 6 FAIL。2026-11-23 に確認）
+
+### Default privileges (0011) (14 checks)
+
+On Supabase, every new table, sequence and function that `postgres` creates in `public` gets full privileges for `anon`, `authenticated` and `service_role` by default. Migration 0011 closes this for future objects; existing objects keep the grants set in 0004–0010. We still write per-table revoke / grant in every migration (two layers).
+
+- **Why `FOR ROLE postgres`**: default privileges are stored per creating role. Without `FOR ROLE`, the statement only changes the defaults of whoever runs it, so the `postgres` defaults could stay open.
+- **Functions and `PUBLIC`**: Postgres grants `EXECUTE` on new functions to `PUBLIC` (every role). Revoking from `anon` / `authenticated` `in schema public` is not enough, because they can still execute through `PUBLIC`. 0011 also runs a schema-less `revoke execute on functions from public`, so functions created by `postgres` in any schema no longer get `PUBLIC` execute. Extension functions (for example `vector`) are owned by `supabase_admin` and are not affected.
+- **`supabase_admin` cannot be changed**: `postgres` is neither a superuser nor a member of `supabase_admin`, so `alter default privileges for role supabase_admin ...` fails with `42501 permission denied to change default privileges`. Objects created by `supabase_admin` still get the old defaults.
+- **How it is checked** (inside a transaction that always rolls back, so nothing is left):
+  - the connection runs as the owner role of 0011 (1 check)
+  - the `postgres` rows of `pg_default_acl` for public tables / sequences / functions and the all-schemas row (4 checks). The report shows `postgres` as `owner`, because `redact()` would hide the word when the local DB password is `postgres`
+  - a throwaway table, identity sequence and function: `anon` / `authenticated` get nothing; `service_role` gets only SELECT, INSERT, UPDATE, DELETE on the table, USAGE, SELECT, UPDATE on the sequence and EXECUTE on the function (9 checks)
+- **Positive control**: after `supabase/sql/0011_rollback.sql`, 11 of the 14 checks FAIL (470 PASS / 11 FAIL, checked on 2026-12-04). Re-apply 0011 and they PASS again.
+- The same checks for the SQL Editor are in `supabase/sql/0011_verify.sql` (`[PRE]` / `[POST]` / `[PROBE]`).
 
 ### 列の読み取り（SELECT）の確認
 
