@@ -116,6 +116,24 @@ const EXPECTED_QUOTA_TABLE_PRIVILEGES = deepFreeze({ anon: [], authenticated: []
 const DAILY_QUESTION_LIMIT = 20; // 0008 の daily_limit と同じ
 const CONCURRENT_QUOTA_CALLS = 25; // 同時に呼ぶ回数（上限より多く）
 
+// ---------- RLS 用の判定関数（0012：private スキーマ） ----------
+// API に出ない private に置く。USAGE はどの role にも無い（ポリシーは OID で呼ぶので要らない）。
+// EXECUTE は authenticated だけ（ポリシーの評価に要る）。RPC で呼ぶと 404（PGRST202）
+const PRIVATE_SCHEMA = "private";
+const RLS_HELPERS = deepFreeze([
+  { name: "is_admin", signature: "private.is_admin()" },
+  { name: "is_org_member", signature: "private.is_org_member(uuid)" },
+  { name: "is_org_owner", signature: "private.is_org_owner(uuid)" },
+]);
+const RLS_HELPER_NAMES = RLS_HELPERS.map((f) => f.name);
+const EXPECTED_RLS_HELPER_EXECUTE = deepFreeze({ anon: false, authenticated: true, service_role: false });
+// 表示では postgres を owner と書く（redact() が「postgres」を置き換えてしまうため。default privileges と同じ）
+const EXPECTED_RLS_HELPER_ACL = "authenticated=X, owner=X";
+const EXPECTED_RLS_HELPER_ATTRS = 'owner=owner secdef=true config={"search_path=\\"\\""}';
+const EXPECTED_RLS_HELPER_POLICIES = 16; // public の 14 件と storage.objects の 2 件
+const RPC_NOT_FOUND = "PGRST202"; // PostgREST：スキーマキャッシュに関数が無い（404）
+const RPC_INVALID_SCHEMA = "PGRST106"; // PostgREST：公開していないスキーマ（406）
+
 // EXECUTE を確かめる関数（ローカルの Postgres で has_function_privilege）
 const FUNCTION_EXECUTE_CHECKS = deepFreeze([
   { name: RAG_RPC, signature: RAG_RPC_SIGNATURE, expected: EXPECTED_RAG_RPC_EXECUTE },
@@ -149,14 +167,15 @@ const REPORT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "reports");
 const REPORT_FILE = resolve(REPORT_DIR, "verify-rls-latest.md");
 const CONTROL_REPORT_FILE = resolve(REPORT_DIR, "verify-rls-control.md");
 // migrations（0001・0003・0004・0005・0007・0008）にある public の関数
+// （RLS 用の判定関数 is_admin・is_org_member・is_org_owner は 0012 で private に移したので、ここには無い）
 const KNOWN_RPC = [
-  "is_admin", "handle_new_user", "set_updated_at",
+  "handle_new_user", "set_updated_at",
   "prevent_paid_amount_change", "prevent_profile_role_change", "rls_auto_enable",
-  "is_org_member", "is_org_owner", RAG_RPC, QUOTA_RPC,
+  RAG_RPC, QUOTA_RPC,
 ];
-// authenticated が呼べてよい関数（RLS 用の判定・RAG の検索・質問の回数）。それ以外はトリガー用で、誰も呼べない
+// authenticated が呼べてよい関数（RAG の検索・質問の回数）。それ以外はトリガー用で、誰も呼べない
 // （QUOTA_RPC は呼ぶと回数が増えるので、TRIGGER_RPC のように全員で呼ぶループには入れない）
-const AUTH_RPC = ["is_admin", "is_org_member", "is_org_owner", RAG_RPC, QUOTA_RPC];
+const AUTH_RPC = [RAG_RPC, QUOTA_RPC];
 const TRIGGER_RPC = KNOWN_RPC.filter((n) => !AUTH_RPC.includes(n));
 
 // ログインして試す立場（会社ごとの役割）
@@ -222,6 +241,13 @@ function describe(r) {
 function isDenied(r) {
   if (r.error) return true;
   return Array.isArray(r.data) ? r.data.length === 0 : r.data == null;
+}
+// RLS 用の判定関数（0012 で private に移した）は、RPC では見つからない：404・PGRST202
+async function rpcHiddenTest(role, op, run) {
+  const r = await attempt(run);
+  const actual = r.error ? `HTTP ${r.status ?? "?"} ${errText(r.error)}` : `HTTP ${r.status ?? "?"} data=${r.data}`;
+  record(role, op, `not found (HTTP 404 ${RPC_NOT_FOUND})`, actual,
+    !!r.error && r.status === 404 && r.error.code === RPC_NOT_FOUND);
 }
 const sameSet = (a, b) => {
   const sa = new Set(a);
@@ -476,11 +502,10 @@ async function runAnon() {
   const noKey = await raw({});
   record(role, "raw fetch /rest/v1/projects (no apikey)", "denied (non-2xx)", `HTTP ${noKey.status}`, !noKey.ok);
 
-  const who = await attempt(() => anon.rpc("is_admin"));
-  record(role, "rpc is_admin", "denied (error)", describe(who), !!who.error);
+  // RLS 用の判定関数（0012 で private に移した）：RPC では見つからない
+  await rpcHiddenTest(role, "rpc is_admin", () => anon.rpc("is_admin"));
   for (const fn of ["is_org_member", "is_org_owner"]) {
-    const r = await attempt(() => anon.rpc(fn, { org: orgIds.a }));
-    record(role, `rpc ${fn}(company A)`, "denied (error)", r.error ? describe(r) : `data=${r.data}`, !!r.error);
+    await rpcHiddenTest(role, `rpc ${fn}(company A)`, () => anon.rpc(fn, { org: orgIds.a }));
   }
   const rag = await attempt(() => anon.rpc(RAG_RPC, { query_embedding: chunks[0].embedding }));
   record(role, `rpc ${RAG_RPC}`, "denied (error)", describe(rag), !!rag.error);
@@ -807,18 +832,13 @@ async function runTenant(t, c) {
     c.storage.from(BUCKET).remove([visPaths[0], otherPaths[0]]));
 
   // --- RPC
-  const who = await attempt(() => c.rpc("is_admin"));
-  record(role, "rpc is_admin", "false (no escalation)", who.error ? describe(who) : `data=${who.data}`,
-    !who.error && who.data === false);
-  const rpcBool = async (fn, org, label, expected) => {
-    const x = await attempt(() => c.rpc(fn, { org }));
-    record(role, `rpc ${fn}(${label})`, String(expected), x.error ? describe(x) : `data=${x.data}`,
-      !x.error && x.data === expected);
-  };
-  await rpcBool("is_org_member", t.orgId, "own company", true);
-  await rpcBool("is_org_member", t.otherOrgId, "other company", false);
-  await rpcBool("is_org_owner", t.orgId, "own company", t.orgRole === "owner");
-  await rpcBool("is_org_owner", t.otherOrgId, "other company", false);
+  // RLS 用の判定関数（0012 で private に移した）：ログインしていても RPC では見つからない
+  await rpcHiddenTest(role, "rpc is_admin", () => c.rpc("is_admin"));
+  const rpcHidden = (fn, org, label) => rpcHiddenTest(role, `rpc ${fn}(${label})`, () => c.rpc(fn, { org }));
+  await rpcHidden("is_org_member", t.orgId, "own company");
+  await rpcHidden("is_org_member", t.otherOrgId, "other company");
+  await rpcHidden("is_org_owner", t.orgId, "own company");
+  await rpcHidden("is_org_owner", t.otherOrgId, "other company");
   for (const fn of TRIGGER_RPC) {
     await writeTest(role, `rpc ${fn}`, () => c.rpc(fn), "denied (error), data unchanged");
   }
@@ -858,8 +878,8 @@ async function runAdmin() {
   record(role, "download all files", `${files.length}/${files.length} ok`, `${n}/${files.length} ok`, n === files.length);
   const ev = await attempt(() => c.from("stripe_events").select("*"));
   record(role, "select stripe_events", "denied (service_role only)", describe(ev), isDenied(ev));
-  const who = await attempt(() => c.rpc("is_admin"));
-  record(role, "rpc is_admin", "true", who.error ? describe(who) : `data=${who.data}`, !who.error && who.data === true);
+  // 管理者も RPC では呼べない（0012。管理者かどうかの判定はポリシーの中だけで使う）
+  await rpcHiddenTest(role, "rpc is_admin", () => c.rpc("is_admin"));
 
   // RAG の検索：管理者は全社の行が対象
   const b3 = paidFileChunkOf(projects.filter((p) => p.organization_id === orgIds.b));
@@ -1681,6 +1701,168 @@ async function runDefaultPrivileges() {
   }
 }
 
+// 6. RLS 用の判定関数（0012）：private スキーマに置き、USAGE は無し・EXECUTE は authenticated だけ
+//    0012 が当たっていなくても項目の数は変わらない（無いものは missing と書いて FAIL）
+const RLS_HELPER_SCHEMAS_SQL = `
+  select k.name,
+         coalesce((select string_agg(n.nspname, ', ' order by n.nspname collate "C")
+                   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                   where p.proname = k.name), 'none') as schemas
+  from unnest($1::text[]) as k(name)`;
+
+// postgres は owner と書く（redact() 対策）。持ち主以外の項目だけを other_acl に出す
+const PRIVATE_SCHEMA_SQL = `
+  select n.oid is not null as present,
+         case when pg_get_userbyid(n.nspowner) = 'postgres' then 'owner' else pg_get_userbyid(n.nspowner) end as owner,
+         (select coalesce(string_agg(x.item, ', ' order by x.item collate "C"), 'none')
+          from (select regexp_replace(split_part(a::text, '/', 1), '^=', 'PUBLIC=') as item
+                from unnest(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+                where split_part(a::text, '=', 1) <> pg_get_userbyid(n.nspowner)) x) as other_acl,
+         has_schema_privilege('anon', n.oid, 'USAGE') as anon,
+         has_schema_privilege('authenticated', n.oid, 'USAGE') as authenticated,
+         has_schema_privilege('service_role', n.oid, 'USAGE') as service_role
+  from (select $1::text as name) s
+  left join pg_namespace n on n.nspname = s.name`;
+
+const RLS_HELPER_FUNCTION_SQL = `
+  select f.sig,
+         (select string_agg(x.item, ', ' order by x.item collate "C")
+          from (select regexp_replace(regexp_replace(split_part(a::text, '/', 1), '^postgres=', 'owner='),
+                                      '^=', 'PUBLIC=') as item
+                from unnest(coalesce(p.proacl, acldefault('f', p.proowner))) a) x) as acl,
+         'owner=' || case when pg_get_userbyid(p.proowner) = 'postgres' then 'owner' else pg_get_userbyid(p.proowner) end
+           || ' secdef=' || p.prosecdef::text || ' config=' || coalesce(p.proconfig::text, 'null') as attrs,
+         has_function_privilege('anon', p.oid, 'EXECUTE') as anon,
+         has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated,
+         has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role
+  from unnest($1::text[]) as f(sig)
+  left join pg_proc p on p.oid = to_regprocedure(f.sig)`;
+
+const RLS_HELPER_POLICIES_SQL = `
+  select (select count(distinct d.objid)::int from pg_depend d
+          join pg_proc p on p.oid = d.refobjid
+          where d.classid = 'pg_policy'::regclass and d.refclassid = 'pg_proc'::regclass
+            and p.pronamespace = to_regnamespace($1)) as depending,
+         (select count(*)::int from pg_policies pol
+          where pol.schemaname in ('public', 'storage')
+            and (strpos(coalesce(pol.qual, ''), $1 || '.') > 0
+                 or strpos(coalesce(pol.with_check, ''), $1 || '.') > 0)) as shown`;
+
+async function runPrivateSchema() {
+  const group = "grants:private";
+  const fail = (op, expect, e) => record(group, op, expect, `error: ${String(e.message).slice(0, 70)}`, false);
+
+  // 3 つの関数のスキーマ：private にだけある（public には無い）
+  try {
+    const rows = await queryLocalDb(RLS_HELPER_SCHEMAS_SQL, [RLS_HELPER_NAMES]);
+    for (const name of RLS_HELPER_NAMES) {
+      const actual = rows.find((r) => r.name === name)?.schemas ?? "missing";
+      record(group, `[private] schema of ${name} (all overloads)`, PRIVATE_SCHEMA, actual, actual === PRIVATE_SCHEMA);
+    }
+  } catch (e) {
+    for (const name of RLS_HELPER_NAMES) fail(`[private] schema of ${name} (all overloads)`, PRIVATE_SCHEMA, e);
+  }
+
+  // private スキーマ：持ち主は postgres、持ち主以外の項目なし、USAGE は 3 つの role とも無い
+  const usageRoles = Object.keys(EXPECTED_RLS_HELPER_EXECUTE);
+  try {
+    const [s] = await queryLocalDb(PRIVATE_SCHEMA_SQL, [PRIVATE_SCHEMA]);
+    const missing = !s.present;
+    record(group, "[private] schema owner", "owner", missing ? "schema missing" : s.owner, !missing && s.owner === "owner");
+    record(group, "[private] schema acl: grantees other than owner (no PUBLIC / anon / authenticated / service_role)",
+      "none", missing ? "schema missing" : s.other_acl, !missing && s.other_acl === "none");
+    for (const roleName of usageRoles) {
+      record(`grants:${roleName}`, `[private] USAGE on schema ${PRIVATE_SCHEMA}`, "false",
+        missing ? "schema missing" : String(s[roleName]), !missing && s[roleName] === false);
+    }
+  } catch (e) {
+    fail("[private] schema owner", "owner", e);
+    fail("[private] schema acl: grantees other than owner (no PUBLIC / anon / authenticated / service_role)", "none", e);
+    for (const roleName of usageRoles) {
+      record(`grants:${roleName}`, `[private] USAGE on schema ${PRIVATE_SCHEMA}`, "false",
+        `error: ${String(e.message).slice(0, 70)}`, false);
+    }
+  }
+
+  // 関数ごと：proacl・持ち主・security definer・search_path・3 つの role の EXECUTE
+  const sigs = RLS_HELPERS.map((f) => f.signature);
+  let fnRows = null;
+  let fnError = null;
+  try {
+    fnRows = await queryLocalDb(RLS_HELPER_FUNCTION_SQL, [sigs]);
+  } catch (e) {
+    fnError = e;
+  }
+  for (const sig of sigs) {
+    const row = fnRows?.find((r) => r.sig === sig);
+    const present = row && row.acl !== null;
+    const show = (v) => (fnError ? `error: ${String(fnError.message).slice(0, 70)}` : present ? v : "missing");
+    record(group, `[private] proacl of ${sig}`, EXPECTED_RLS_HELPER_ACL, show(row?.acl),
+      !!present && row.acl === EXPECTED_RLS_HELPER_ACL);
+    record(group, `[private] owner / security definer / search_path of ${sig}`, EXPECTED_RLS_HELPER_ATTRS,
+      show(row?.attrs), !!present && row.attrs === EXPECTED_RLS_HELPER_ATTRS);
+    for (const [roleName, expected] of Object.entries(EXPECTED_RLS_HELPER_EXECUTE)) {
+      record(`grants:${roleName}`, `[private] EXECUTE on ${sig}`, String(expected), show(String(row?.[roleName])),
+        !!present && row[roleName] === expected);
+    }
+  }
+
+  // ポリシー：16 件が private の関数を OID で指し、式の表示にも private. が出る
+  try {
+    const [p] = await queryLocalDb(RLS_HELPER_POLICIES_SQL, [PRIVATE_SCHEMA]);
+    record(group, "[private] policies depending on private functions (pg_depend)", String(EXPECTED_RLS_HELPER_POLICIES),
+      String(p.depending), p.depending === EXPECTED_RLS_HELPER_POLICIES);
+    record(group, "[private] policies in public / storage whose expression shows private.",
+      String(EXPECTED_RLS_HELPER_POLICIES), String(p.shown), p.shown === EXPECTED_RLS_HELPER_POLICIES);
+  } catch (e) {
+    fail("[private] policies depending on private functions (pg_depend)", String(EXPECTED_RLS_HELPER_POLICIES), e);
+    fail("[private] policies in public / storage whose expression shows private.", String(EXPECTED_RLS_HELPER_POLICIES), e);
+  }
+
+  // 名前で直接呼ぶと、USAGE が無いので 42501（rollback で終わるトランザクションの中。client-a として）
+  const byNameOp = "[private] call private.is_admin() by name as authenticated (rolled back)";
+  const byNameExpect = "42501 permission denied for schema private";
+  try {
+    const actual = await inRolledBackTransaction(async (client) => {
+      await client.query("set local role authenticated");
+      await client.query("select set_config('request.jwt.claims', $1, true)",
+        [JSON.stringify({ sub: ids.a, role: "authenticated" })]);
+      try {
+        const r = await client.query("select private.is_admin() as v");
+        return `no error: ${r.rows[0]?.v}`;
+      } catch (e) {
+        return `${e.code} ${e.message}`;
+      }
+    });
+    record("grants:authenticated", byNameOp, byNameExpect, actual, actual === byNameExpect);
+  } catch (e) {
+    fail(byNameOp, byNameExpect, e);
+  }
+
+  // REST：private は公開していないスキーマ（Content-Profile: private は 406・PGRST106）
+  const ca = await signIn(`client-a${DOMAIN}`);
+  const token = (await ca.auth.getSession()).data.session?.access_token;
+  if (token) secrets.push(token);
+  for (const [role, auth] of [["anon", cfg.anonKey], ["client-a", token]]) {
+    const op = `[private] POST /rest/v1/rpc/is_admin with Content-Profile: ${PRIVATE_SCHEMA}`;
+    const expect = `HTTP 406 ${RPC_INVALID_SCHEMA}`;
+    try {
+      const res = await cfg.fetch(`${cfg.url}/rest/v1/rpc/is_admin`, {
+        method: "POST",
+        headers: { apikey: cfg.anonKey, Authorization: `Bearer ${auth}`, "Content-Type": "application/json",
+          "Content-Profile": PRIVATE_SCHEMA },
+        body: "{}",
+      });
+      let code = null;
+      try { code = JSON.parse(await res.text()).code ?? null; } catch { /* JSON でなければ null */ }
+      record(role, op, expect, `HTTP ${res.status} ${code ?? "(no code)"}`,
+        res.status === 406 && code === RPC_INVALID_SCHEMA);
+    } catch (e) {
+      record(role, op, expect, `error: ${String(e.message).slice(0, 70)}`, false);
+    }
+  }
+}
+
 // --positive-control[=table.column]：期待値の写しから 1 列を抜き、存在しない列を 1 つ足して、
 // 列の確認が FAIL を出せることを確かめる。本物の期待値（EXPECTED_READABLE_COLUMNS）は変えない
 function parseControlArg(argv) {
@@ -1839,6 +2021,7 @@ async function main() {
   await runQuotaTablePrivileges();
   await runFunctionPrivileges();
   await runDefaultPrivileges();
+  await runPrivateSchema();
   await runRpcList();
   await runCleanupCheck(initial);
 
