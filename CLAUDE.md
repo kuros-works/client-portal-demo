@@ -46,7 +46,9 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
 
 ## テーブル設計
 
-定義は `supabase/migrations/`（0001 が初期設定、0002 が Storage ポリシーの修正、0003 が案件ごとの請求の準備、0004 が権限の締め直し、0005 が会社単位への切り替え、0006 が projects.client_id の削除と service_role の権限の締め直し、0007 が RAG 用の DB（vector 拡張・project_notes・project_chunks・match_project_chunks）、0008 が質問の回数制限（question_usage・consume_question_quota）、0009 がファイルの取り込みの状態（project_file_ingests・project_chunks の (file_id, project_id) の索引）、0010 が Storage のお客様向けポリシーに「project_files にその storage_path の行がある」条件の追加、0011 が default privileges の締め直し（postgres がこれから public に作る表・シーケンス・関数））。本番に当てる前と後の確認・戻し方は `supabase/sql/`（`0005_verify.sql`・`0005_rollback.sql`・`0006_verify.sql`・`0006_rollback.sql`・`0007_verify.sql`・`0007_rollback.sql`・`0008_verify.sql`・`0008_rollback.sql`・`0009_verify.sql`・`0009_rollback.sql`・`0010_verify.sql`・`0010_rollback.sql`・`0011_verify.sql`・`0011_rollback.sql`）。
+定義は `supabase/migrations/`（0001 が初期設定、0002 が Storage ポリシーの修正、0003 が案件ごとの請求の準備、0004 が権限の締め直し、0005 が会社単位への切り替え、0006 が projects.client_id の削除と service_role の権限の締め直し、0007 が RAG 用の DB（vector 拡張・project_notes・project_chunks・match_project_chunks）、0008 が質問の回数制限（question_usage・consume_question_quota）、0009 がファイルの取り込みの状態（project_file_ingests・project_chunks の (file_id, project_id) の索引）、0010 が Storage のお客様向けポリシーに「project_files にその storage_path の行がある」条件の追加、0011 が default privileges の締め直し（postgres がこれから public に作る表・シーケンス・関数）、0012 が RLS 用の判定関数（is_admin・is_org_member・is_org_owner）の private スキーマへの移動）。本番に当てる前と後の確認・戻し方は `supabase/sql/`（`0005_verify.sql`・`0005_rollback.sql`・`0006_verify.sql`・`0006_rollback.sql`・`0007_verify.sql`・`0007_rollback.sql`・`0008_verify.sql`・`0008_rollback.sql`・`0009_verify.sql`・`0009_rollback.sql`・`0010_verify.sql`・`0010_rollback.sql`・`0011_verify.sql`・`0011_rollback.sql`・`0012_verify.sql`・`0012_rollback.sql`）。
+
+- 0005〜0010 の古い verify / rollback は、関数を `public.is_admin()`・`public.is_org_member(…)`・`public.is_org_owner(…)` と名前で書いている。0012 の後に使うときは `private.` に読み替える（そのまま流すと 42883 で止まる）
 
 - **profiles**：id、email、name、role、created_at
   - id は auth.users(id) への外部キー（削除時は連動して削除）
@@ -116,7 +118,11 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - 各テーブルに「admin all」（管理者は全操作）と、お客様の閲覧用のポリシー（「client select own」など）を置く
   - お客様が見られる範囲：profiles は自分の行、organizations は自分の会社、organization_members は自分の会社のメンバーの行、projects は自分の会社の案件、project_files は自分の会社の案件のファイル（その案件の amount が null または `paid` のときだけ）、project_notes は自分の会社の案件のメモ（支払いの状態に関係なく）、project_chunks は自分の会社の案件の行（メモ由来はいつでも、ファイル由来は project_files と同じ条件）。question_usage は自分の行も見えない（ポリシーなし。管理者も同じ）。project_file_ingests はお客様には見えない（管理者だけ）。owner と staff で見られる範囲は同じ
   - Storage は、パスの先頭フォルダが自分の会社の案件ID のファイルだけ読める（0002 で `storage.objects.name` を明示する形に修正済み。0003 で project_files と同じ支払いの条件を追加。0010 で、同じ storage_path の project_files の行があり、その行の案件がパスの先頭フォルダの案件と同じことも条件に追加。行の無い実体（ファイルの行を消した後に Storage の削除だけ失敗したもの）は、パスを知っていてもお客様からは読めない。管理者のポリシー（`project-files: admin all`）は変えていないので、管理者は読める・消せる）
-  - 管理者の判定は `is_admin()`、会社の判定は `is_org_member(org)`・`is_org_owner(org)`（どれも security definer・`search_path = ''`・実行できるのは authenticated のみ）。organization_members のポリシーが自分自身を参照して無限ループにならないよう、判定は必ずこの関数を通す
+  - 管理者の判定は `private.is_admin()`、会社の判定は `private.is_org_member(org)`・`private.is_org_owner(org)`（どれも security definer・`search_path = ''`・持ち主 postgres・EXECUTE は authenticated のみ）。organization_members のポリシーが自分自身を参照して無限ループにならないよう、判定は必ずこの関数を通す
+    - 0012 で public から private スキーマに移した（`alter function … set schema`。OID は変わらないので、ポリシーは作り直していない）。private は API に出さない（config.toml の `[api] schemas`・本番の Data API の Exposed schemas に入れない）。RPC で呼ぶと 404 `PGRST202`
+    - private の USAGE はどの role にも無い（PUBLIC・anon・authenticated・service_role）。ポリシーは OID で関数を呼ぶので USAGE なしで動き、名前で直接呼ぶと 42501 `permission denied for schema private`。EXECUTE を外すと表もストレージも 42501 で読めなくなるので、authenticated の EXECUTE は外さない
+    - 使っているのは 16 件のポリシー（public の 14 件・storage.objects の 2 件。対象 role はすべて authenticated）。is_org_owner を使うポリシーは無い（オーナーの判定はアプリが organization_members.role で行う）。アプリ（`src/`）はこの 3 つを呼んでいない
+    - FORCE RLS は入れない：postgres は superuser ではないが `rolbypassrls = true` なので、FORCE をかけても security definer の関数の中は RLS を通らず、効かない（ローカルで確認済み）
   - 権限（0004 で「いったん revoke してから、アプリが使う分だけ grant」に整理。0005・0007・0008・0009 の新しい表も同じ）：authenticated は profiles・organizations・organization_members が select だけ、projects が select と列ごとの insert / update（delete なし）、project_files が select / insert / delete、project_notes が select / insert / update、project_chunks が select / insert / delete（update なし）、project_file_ingests が select / insert / update（delete なし。ファイルの行の削除に連動して消える）、question_usage は何も無い。anon には何も与えない
   - project_notes・project_chunks の書き込みは、管理者本人のセッション（authenticated）＋「admin all」ポリシーで行う（この機能では service_role を使わない）
   - service_role は profiles・projects・project_files・organizations・organization_members・project_notes・project_chunks・project_file_ingests の select / insert / update / delete（表全体。project_notes・project_chunks・project_file_ingests は seed 用）、stripe_events は select / insert だけ、question_usage は何も無い（0008）。TRUNCATE・REFERENCES・TRIGGER・MAINTAIN はどの表にも無い（0006・0007・0008・0009 で外した）。RLS を通らない
@@ -148,6 +154,7 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
 - 新しいライブラリを足す前に、必要か確認を取る
 - 新しい表を作るときは、0011 の後も、anon・authenticated に加えて service_role の TRUNCATE・REFERENCES・TRIGGER・MAINTAIN を表ごとに revoke してから、必要な分だけ grant する（2 重の守り。0011 の default privileges は postgres が public に作るものにしか効かず、supabase_admin が作るもの・別の role で当てた migration には効かないため）。verify-rls の `EXPECTED_SERVICE_ROLE_PRIVILEGES`（`scripts/local-seed/verify-rls.mjs`）にもその表を足す
 - 新しい関数を作るときも、0011 の後も関数ごとに、public と呼ばせない role（anon など）から `revoke execute` してから、呼ぶ role にだけ grant する（0001〜0008 と同じ）
+- RLS 用の判定関数（ポリシーの中だけで使うもの）は `private` スキーマに置く。private の USAGE はどの role にも付けない。EXECUTE は public・anon・service_role から revoke して、authenticated にだけ grant する。0011 の default privileges は public だけなので、private の関数も関数ごとに revoke・grant する。private を API の公開スキーマに入れない。アプリから RPC で呼ぶ関数（match_project_chunks・consume_question_quota など）は public に置く
 - コミットメッセージは英語の Conventional Commits 形式（例：`feat: add magic link login`）
 
 ## 決定事項
@@ -215,11 +222,11 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - 本番の Vercel Runtime Logs（2026-11-19 16:36〜17:35、メモ保存 1 回と質問 2 回を含む）は 0 件。質問・資料・答え・鍵は出ていない
   - 答えは数秒で返り、`maxDuration = 60`（`projects/[id]/page.tsx`）の上限にはかからなかった（60 秒の上限そのものが効くかは未確認）
   - Voyage の API キー `client-portal-demo-prod` の LAST USED が 11/19/2026 になった
-- RLS の検証は `scripts/local-seed/`（ローカルの Supabase だけ）。seed は A社（owner・staff）と B社（owner）、案件 6・ファイル 7・project_notes 6・project_chunks 13（埋め込みは偽物の 1024 次元・`dummy-1024`）。`verify-rls.mjs` は 482 checks（0008 で 38、0009 で 37、0010 で 8、0011 で 15 増えた。0008 の時点の内訳は列の確認 55・service_role の表の権限 9・関数の EXECUTE 6。内訳は `scripts/local-seed/README.md`）。陽性対照（`--positive-control`）は 55 checks
+- RLS の検証は `scripts/local-seed/`（ローカルの Supabase だけ）。seed は A社（owner・staff）と B社（owner）、案件 6・ファイル 7・project_notes 6・project_chunks 13（埋め込みは偽物の 1024 次元・`dummy-1024`）。`verify-rls.mjs` は 510 checks（0008 で 38、0009 で 37、0010 で 8、0011 で 15、0012 で 28 増えた。0008 の時点の内訳は列の確認 55・service_role の表の権限 9・関数の EXECUTE 6。内訳は `scripts/local-seed/README.md`）。陽性対照（`--positive-control`）は 55 checks
   - question_usage は service_role から読めないので、verify-rls はローカルの pg 接続で読む。書き込みもできる接続は「seed ユーザーの回数の行の削除」と「rollback で終わるトランザクション」の 2 つだけに使う。テストの前・回数のテストの最初と finally で seed ユーザーの行を消す
   - RAG の陽性対照は `scripts/local-seed/positive-control/`（ローカル専用・127.0.0.1:54322 だけ）。project_chunks の「client select own」を A（`using (true)`）にすると 32 FAIL、B（支払いの条件を外す）にすると 25 FAIL。`restore.sql` で戻すと qual が元と文字まで同じになり、全部 PASS に戻る（件数は 0007 の時点で測ったもの）。手順は `scripts/local-seed/README.md`
   - 回数制限の陽性対照 C は同じフォルダの `break-c.sql`（上限の where を外す）・`restore-c.sql`・`prosrc-c.sql`。6 FAIL / 416 PASS → 戻して 422 PASS
-- CI（`.github/workflows/verify-rls.yml`・PR #14）：main への PR ごとに、GitHub Actions が手元と同じローカルの Supabase を立ち上げ、seed と verify-rls（482 項目）を流す
+- CI（`.github/workflows/verify-rls.yml`・PR #14）：main への PR ごとに、GitHub Actions が手元と同じローカルの Supabase を立ち上げ、seed と verify-rls（510 項目）を流す
   - verify-rls は main の必須チェック（ルールセット）。FAIL があるとマージできない。main へは直接 push できないので、ブランチと PR で入れる
   - 陽性対照：projects をわざと authenticated 全員に見えるようにした PR（#15）は PASS 410 / FAIL 12 で止まり、マージできないことを確認した。マージせずに閉じ、ブランチも削除済み
 - PDF からの回答（0009・PR #17）：0009 の本番適用は 2026-11-22・PR #17 は 2026-11-22 にマージ済み
@@ -235,10 +242,16 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - ローカルで確認済み（2026-11-23）：`db reset` → seed → verify-rls 467 PASS / 0 FAIL。`0010_verify.sql` の POST → rollback → PRE（すべて合格・件数と指紋も同じ）→ もう一度 rollback すると「0010 is not applied」で止まる。rollback した状態の verify-rls は 461 PASS / 6 FAIL（FAIL は足したお客様のテスト 6 件だけ）→ 当て直して POST 合格 → `db reset` → seed → 467 PASS / 0 FAIL
   - 確認 SQL は like ではなく strpos で式の文字を見る（like の `_` は任意の 1 文字なので、`'%project_files%'` がバケット名 `'project-files'` にも当たる）
   - 本番適用 2026-11-23・PR #19 は 2026-11-23 にマージ済み
-- default privileges の締め直し（0011・ブランチ `feat/close-default-privileges`）：
+- default privileges の締め直し（0011・PR #24 は merge 済み（efe3cef））：
   - 調査（2026-12-04・ローカル）：`scripts/local-seed/reports/default-privileges-probe.md`（git 無視）。`in schema public` の revoke で表・シーケンスは閉じるが、関数は PUBLIC 経由で anon・authenticated の EXECUTE が残る。supabase_admin の分は postgres から 42501
   - 本番の読むだけの確認（2026-12-04・SQL Editor）で、ローカルと初期設定が違うことが分かり、0011 を直した：(b)（schema なしの revoke）を外し、3 つの role から all / execute を revoke する形に。verify の [PRE] は表示だけ（current_user だけ合否）、[POST] / [PROBE] はローカル・本番共通の終わりの形が期待値
   - verify-rls に `runDefaultPrivileges()`（15 checks・rollback で終わるトランザクションの中）を足した
   - ローカルで確認済み（2026-12-04・直した版）：古い 0011 を古い rollback で外す → PRE（current_user 合格）→ PROBE は当てる前なので all_ok = false → `migration up` → POST（ok はすべて true・指紋は PRE と同じ）・PROBE（all_ok = true）→ rollback [LOCAL] → PRE（最初の PRE と全行同じ）→ もう一度 [LOCAL] は「0011 is not applied」で止まる・ファイル全体を流すと最初の止める文で止まる → `migration repair 0011 --status reverted` → 当て直して POST・PROBE 合格。本番の元の形をトランザクションの中で作って 0011 を当てても同じ終わりの形になり、[PRODUCTION] で文字まで元に戻ることも確認（最後は rollback）。`db reset` → seed → 482 PASS / 0 FAIL。rollback [LOCAL] の状態は 470 PASS / 12 FAIL（FAIL は足したテストだけ）→ 当て直して 482 PASS / 0 FAIL
-  - 本番は未適用。当てる前に SQL Editor が postgres で動くこと（PRE の 1 行目）を確かめる
+  - 2026-12-04 07:56 に本番に適用済み（SQL Editor）。[PRE] は current_user = postgres、[POST] の ok はすべて true、指紋 4 つ（81〜84）は PRE と同じ、[PROBE] は all_ok = t（`t` は true）
+- RLS 用の判定関数を private スキーマに移す（0012・ブランチ `feat/private-schema-rls-helpers`）：
+  - 調査（2026-12-05・ローカル）：`scripts/local-seed/reports/private-schema-probe.md`（git 無視）。本番で流す読むだけの SELECT もここにある
+  - verify-rls：3 つの関数の RPC の確認（anon・お客様 3 人・管理者の 19 項目）は 404 `PGRST202` を期待する形に変え、`runPrivateSchema()`（28 checks）を足した
+  - ローカルで確認済み（2026-12-05）：PRE（current_user 合格・表示だけ）→ PROBE は当てる前なので all_ok = false → `migration up` → POST（ok はすべて true・指紋 81〜85 は PRE と同じ）・PROBE（all_ok = true）→ ファイル全体の rollback は最初の止める文で止まる → rollback [LOCAL] → PRE（最初の PRE と全行同じ）→ もう一度 [LOCAL] は「0012 is not applied」で止まる → repair → 当て直す → [PRODUCTION] で戻すと PRE の違いは 21〜23 行（service_role の X が無い）だけ → repair → 当て直して POST は最初と全行同じ・PROBE 合格。`db reset` → seed → 510 PASS / 0 FAIL。陽性対照（rollback [LOCAL] の状態）は 463 PASS / 47 FAIL（足した 28 のうち 26・RPC の 19・OpenAPI の RPC 一覧 2。`Content-Profile: private` の 2 つは API の設定を見るので PASS のまま）→ 当て直して 510 PASS / 0 FAIL
+  - rollback の [LOCAL] / [PRODUCTION] の違いは、service_role に EXECUTE を戻すかだけ。ローカルの service_role の X は migration ではなく初期の default privileges で付いたもの。本番は無い見込みなので、当てる前に [PRE] の 21〜23 行で確かめ、あれば [LOCAL] を使う
+  - 本番は未適用（0011 は適用済み）。当てる前に [PRE] の 21〜23 行（service_role の X）を見て、戻し方の節を決める
 - 開発モードで `Date.now()` の Blocking Route 警告が残っているが、`pnpm build` は成功する

@@ -84,7 +84,7 @@ node scripts/local-seed/verify-rls.mjs
 - FAIL が出ても、RLS や migrations は直さない。報告だけ。
 - 結果は `scripts/local-seed/reports/verify-rls-latest.md` に保存される（git 無視。キー・パスワード・トークンは書かない）。
 - 終了コードは、FAIL があれば 1。
-- 全部で 482 checks（0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
+- 全部で 510 checks（0012 の前は 482、0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
 
 ### RAG（0007）の確認
 
@@ -142,6 +142,18 @@ On Supabase, new tables, sequences and functions that `postgres` creates in `pub
   - a throwaway function: its `proacl` has no entry for the three roles (3 checks), and `PUBLIC` keeps `EXECUTE` (the known limit, 1 check)
 - **Positive control**: after the `[LOCAL]` section of `supabase/sql/0011_rollback.sql`, 12 of the 15 checks FAIL (470 PASS / 12 FAIL, checked on 2026-12-04; the owner check, the all-schemas row and the `PUBLIC` check still PASS). Re-apply 0011 and they PASS again (482 PASS).
 - The same checks for the SQL Editor are in `supabase/sql/0011_verify.sql` (`[PRE]` / `[POST]` / `[PROBE]`).
+
+### RLS helpers in a private schema (0012) (28 checks)
+
+Migration 0012 moves `is_admin()`, `is_org_member(uuid)` and `is_org_owner(uuid)` from `public` to a new `private` schema.
+
+- **Why private**: `public` is exposed through the Data API, so every function in it can be called as an RPC (`POST /rest/v1/rpc/is_admin`). These helpers are only meant for policies; the app never calls them, and no policy even uses `is_org_owner`. `private` is not in `[api] schemas` (and must not be added to the production Exposed schemas), so the RPC now returns `404 PGRST202`, and `Content-Profile: private` returns `406 PGRST106`.
+- **Why no role gets `USAGE` on `private`**: a policy stores the function by OID, not by name, and `alter function ... set schema` keeps the OID. Schema `USAGE` is only checked when a name is looked up, so policies keep working without it (all 16 policies, row counts unchanged for the admin, both company A users and company B). Only `EXECUTE` is needed: without it every table and storage read fails with `42501 permission denied for function is_admin`. Leaving `USAGE` off also blocks calling the helpers by name from SQL (`42501 permission denied for schema private`). `EXECUTE` is granted to `authenticated` only.
+- **`FORCE ROW LEVEL SECURITY` had no effect**: `postgres` owns the helpers and has `rolbypassrls = true` (not superuser). With `force row level security` on `profiles` (inside a rolled-back transaction), `is_admin()` still returned true for the admin and false for clients, and row counts were the same. 0012 does not add `FORCE`.
+- **0011 does not cover `private`**: its default privileges are for `public` only. A new function in `private` gets `EXECUTE` for `PUBLIC`; revoke and grant per function.
+- **How it is checked**: the three functions exist only in `private` (3), the schema owner and no grantee other than the owner (2), no `USAGE` for `anon` / `authenticated` / `service_role` (3), each function's `proacl`, owner / security definer / `search_path` and `EXECUTE` for the three roles (15), 16 policies depend on `private` functions and show `private.` (2), a call by name as `authenticated` fails with `42501` (1, rolled back), and `Content-Profile: private` gives `406 PGRST106` for anon and client-a (2). The 19 existing RPC checks for the helpers (anon, the three clients, admin) now expect `404 PGRST202`.
+- **Positive control**: after the `[LOCAL]` section of `supabase/sql/0012_rollback.sql`, 47 checks FAIL (463 PASS / 47 FAIL, checked on 2026-12-05): 26 of the 28 new checks, the 19 RPC checks and the 2 OpenAPI RPC lists. The two `Content-Profile` checks still PASS, because they check the API config, not 0012. Re-apply 0012 and all 510 PASS.
+- The same checks for the SQL Editor are in `supabase/sql/0012_verify.sql` (`[PRE]` / `[POST]` / `[PROBE]`).
 
 ### 列の読み取り（SELECT）の確認
 
@@ -288,4 +300,4 @@ A `security definer` function bypasses the caller's RLS, so keep it small and lo
 
 - Add `set search_path = ''` and write every object with its schema (`public.…`, `auth.uid()`), so a caller cannot swap in their own objects.
 - Grant `execute` only to the roles that need it. Revoke it from `public` and `anon`, then grant it to `authenticated`. New functions also get `EXECUTE` for `PUBLIC` by default (0011 does not change that), and before 0011 the local defaults gave `service_role` execute too; revoke what nothing needs (the demo leaves `service_role`).
-- Answer only about the caller (`auth.uid()`). A function in an exposed schema can also be called through the API as an RPC.
+- Answer only about the caller (`auth.uid()`). A function in an exposed schema can also be called through the API as an RPC; this project keeps its real helpers in the unexposed `private` schema (0012).
