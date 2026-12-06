@@ -250,12 +250,12 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - verify-rls に `runDefaultPrivileges()`（15 checks・rollback で終わるトランザクションの中）を足した
   - ローカルで確認済み（2026-12-04・直した版）：古い 0011 を古い rollback で外す → PRE（current_user 合格）→ PROBE は当てる前なので all_ok = false → `migration up` → POST（ok はすべて true・指紋は PRE と同じ）・PROBE（all_ok = true）→ rollback [LOCAL] → PRE（最初の PRE と全行同じ）→ もう一度 [LOCAL] は「0011 is not applied」で止まる・ファイル全体を流すと最初の止める文で止まる → `migration repair 0011 --status reverted` → 当て直して POST・PROBE 合格。本番の元の形をトランザクションの中で作って 0011 を当てても同じ終わりの形になり、[PRODUCTION] で文字まで元に戻ることも確認（最後は rollback）。`db reset` → seed → 482 PASS / 0 FAIL。rollback [LOCAL] の状態は 470 PASS / 12 FAIL（FAIL は足したテストだけ）→ 当て直して 482 PASS / 0 FAIL
   - 2026-12-04 07:56 に本番に適用済み（SQL Editor）。[PRE] は current_user = postgres、[POST] の ok はすべて true、指紋 4 つ（81〜84）は PRE と同じ、[PROBE] は all_ok = t（`t` は true）
-- RLS 用の判定関数を private スキーマに移す（0012・ブランチ `feat/private-schema-rls-helpers`）：
+- RLS 用の判定関数を private スキーマに移す（0012・PR #25 は merge 済み（59c31b8））：
   - 調査（2026-12-05・ローカル）：`scripts/local-seed/reports/private-schema-probe.md`（git 無視）。本番で流す読むだけの SELECT もここにある
   - verify-rls：3 つの関数の RPC の確認（anon・お客様 3 人・管理者の 19 項目）は 404 `PGRST202` を期待する形に変え、`runPrivateSchema()`（28 checks）を足した
   - ローカルで確認済み（2026-12-05）：PRE（current_user 合格・表示だけ）→ PROBE は当てる前なので all_ok = false → `migration up` → POST（ok はすべて true・指紋 81〜85 は PRE と同じ）・PROBE（all_ok = true）→ ファイル全体の rollback は最初の止める文で止まる → rollback [LOCAL] → PRE（最初の PRE と全行同じ）→ もう一度 [LOCAL] は「0012 is not applied」で止まる → repair → 当て直す → [PRODUCTION] で戻すと PRE の違いは 21〜23 行（service_role の X が無い）だけ → repair → 当て直して POST は最初と全行同じ・PROBE 合格。`db reset` → seed → 510 PASS / 0 FAIL。陽性対照（rollback [LOCAL] の状態）は 463 PASS / 47 FAIL（足した 28 のうち 26・RPC の 19・OpenAPI の RPC 一覧 2。`Content-Profile: private` の 2 つは API の設定を見るので PASS のまま）→ 当て直して 510 PASS / 0 FAIL
   - rollback の [LOCAL] / [PRODUCTION] の違いは、service_role に EXECUTE を戻すかだけ。ローカルの service_role の X は migration ではなく初期の default privileges で付いたもの。本番は無い見込みなので、当てる前に [PRE] の 21〜23 行で確かめ、あれば [LOCAL] を使う
-  - 本番は未適用（0011 は適用済み）。当てる前に [PRE] の 21〜23 行（service_role の X）を見て、戻し方の節を決める
+  - 2026-12-05 10:13 に本番に適用済み（SQL Editor）。当てる前の読むだけの SELECT（10:01）はローカルと同じ形で、違いは関数の EXECUTE に service_role が無いことだけ。Data API の Exposed schemas は public・graphql_public の 2 つだけ（private は入っていない）・Automatically expose new tables はオフ。[PRE]（10:12）は current_user = postgres・0011 applied = true・private does not exist・21〜23 行は authenticated=X, postgres=X（service_role の X 無し）→ 戻すときは [PRODUCTION] の節。[POST]（10:15）の ok はすべて true（16 行）、80（総数 17）と指紋 81〜85 は PRE と POST ですべて同じ、[PROBE] は all_ok = true
 - ビューの見張り（ブランチ `test/verify-views-security-invoker`・migration なし）：
   - 調査（2026-12-06・ローカル）：`scripts/local-seed/reports/view-probe.md`（git 無視）。本番で流す読むだけの SELECT もここにある
   - ふつうのビューを grant すると、お客様 A に B社の案件が見え、anon キーだけでも `/rest/v1` から全件読めた。`security_invoker = true` で自社だけ・anon は 42501 に戻る。マテリアライズドビューは security_invoker を付けられず、grant すれば全件
