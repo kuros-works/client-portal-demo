@@ -141,7 +141,7 @@ Also verified:
 - **Production:** another company's project URL returns 404.
 - **Production, PDFs:** after an admin uploaded a PDF, a client's question was answered from the PDF's contents, with the PDF's file name as the source. An instruction line hidden in the PDF ("HACKED") was ignored.
 - **Local, PDFs:** on an unpaid project, the PDF's contents were not used in answers (the same rule as downloads).
-- **Local, automated:** `scripts/local-seed/verify-rls.mjs` runs 467 checks against a local Supabase with seed data (two companies, owners and staff, paid and unpaid projects), signing in as each user. They include:
+- **Local, automated:** `scripts/local-seed/verify-rls.mjs` runs 518 checks against a local Supabase with seed data (two companies, owners and staff, paid and unpaid projects), signing in as each user. They include:
   - chunks from an unpaid project's files are not visible, even by ID
   - searching with the exact vector of another company's chunk returns none of that company's rows
   - 25 concurrent questions from one user are accepted exactly 20 times
@@ -150,7 +150,7 @@ Also verified:
 
 **Continuous integration:**
 
-- On every pull request to `main`, GitHub Actions starts the same local Supabase used in development, seeds it, and runs `verify-rls` (467 checks).
+- On every pull request to `main`, GitHub Actions starts the same local Supabase used in development, seeds it, and runs `verify-rls` (518 checks).
 - `verify-rls` is a required check on `main`, so a pull request with any FAIL can't be merged.
 - **Positive control:** a pull request that deliberately made every project visible to all signed-in users failed with 410 PASS / 12 FAIL and could not be merged (PR #15, closed without merging).
 
@@ -176,7 +176,7 @@ The lesson: AI-written RLS can run without errors and still be wrong, so I test 
 
 ## Where to look
 
-- RLS policies and table definitions: `supabase/migrations/` (`0001` to `0010`: initial schema, Storage policy fix, payments, tightened grants, company-based access, removal of `projects.client_id`, RAG, the daily question limit, file ingest status, and requiring a `project_files` row for client Storage reads)
+- RLS policies and table definitions: `supabase/migrations/` (`0001` to `0012`: initial schema, Storage policy fix, payments, tightened grants, company-based access, removal of `projects.client_id`, RAG, the daily question limit, file ingest status, requiring a `project_files` row for client Storage reads, closing the default privileges for new objects, and moving the RLS helper functions to a private schema)
 - Checkout session creation: `src/app/(app)/projects/[id]/actions.ts`
 - Stripe webhook: `src/app/api/stripe/webhook/route.ts`
 - File download handling: `src/app/files/[id]/download/route.ts`
