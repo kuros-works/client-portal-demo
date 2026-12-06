@@ -155,6 +155,8 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
 - 新しい表を作るときは、0011 の後も、anon・authenticated に加えて service_role の TRUNCATE・REFERENCES・TRIGGER・MAINTAIN を表ごとに revoke してから、必要な分だけ grant する（2 重の守り。0011 の default privileges は postgres が public に作るものにしか効かず、supabase_admin が作るもの・別の role で当てた migration には効かないため）。verify-rls の `EXPECTED_SERVICE_ROLE_PRIVILEGES`（`scripts/local-seed/verify-rls.mjs`）にもその表を足す
 - 新しい関数を作るときも、0011 の後も関数ごとに、public と呼ばせない role（anon など）から `revoke execute` してから、呼ぶ role にだけ grant する（0001〜0008 と同じ）
 - RLS 用の判定関数（ポリシーの中だけで使うもの）は `private` スキーマに置く。private の USAGE はどの role にも付けない。EXECUTE は public・anon・service_role から revoke して、authenticated にだけ grant する。0011 の default privileges は public だけなので、private の関数も関数ごとに revoke・grant する。private を API の公開スキーマに入れない。アプリから RPC で呼ぶ関数（match_project_chunks・consume_question_quota など）は public に置く
+- ビューを作るときは `with (security_invoker = true)` を付ける。ふつうのビューは持ち主（postgres・`rolbypassrls = true`）の権限で動くので、grant すると RLS を通らずに全社の行が見える（anon に grant すれば anon キーだけで全件）。マテリアライズドビューは security_invoker を付けられない（22023）ので、anon・authenticated（PUBLIC も）に grant しない。verify-rls の `runViewGuards()` が public・graphql_public で見張る
+  - 0011 の default privileges が効くのは postgres が public に作るものだけ。supabase_admin が public に作るビューと、postgres が storage に作るビューには、作った時点で anon・authenticated に全部の権限が付く（ローカルの pg_default_acl で確認。storage は API に出ていない）
 - コミットメッセージは英語の Conventional Commits 形式（例：`feat: add magic link login`）
 
 ## 決定事項
@@ -222,11 +224,11 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - 本番の Vercel Runtime Logs（2026-11-19 16:36〜17:35、メモ保存 1 回と質問 2 回を含む）は 0 件。質問・資料・答え・鍵は出ていない
   - 答えは数秒で返り、`maxDuration = 60`（`projects/[id]/page.tsx`）の上限にはかからなかった（60 秒の上限そのものが効くかは未確認）
   - Voyage の API キー `client-portal-demo-prod` の LAST USED が 11/19/2026 になった
-- RLS の検証は `scripts/local-seed/`（ローカルの Supabase だけ）。seed は A社（owner・staff）と B社（owner）、案件 6・ファイル 7・project_notes 6・project_chunks 13（埋め込みは偽物の 1024 次元・`dummy-1024`）。`verify-rls.mjs` は 510 checks（0008 で 38、0009 で 37、0010 で 8、0011 で 15、0012 で 28 増えた。0008 の時点の内訳は列の確認 55・service_role の表の権限 9・関数の EXECUTE 6。内訳は `scripts/local-seed/README.md`）。陽性対照（`--positive-control`）は 55 checks
+- RLS の検証は `scripts/local-seed/`（ローカルの Supabase だけ）。seed は A社（owner・staff）と B社（owner）、案件 6・ファイル 7・project_notes 6・project_chunks 13（埋め込みは偽物の 1024 次元・`dummy-1024`）。`verify-rls.mjs` は 518 checks（0008 で 38、0009 で 37、0010 で 8、0011 で 15、0012 で 28、ビューの見張りで 8 増えた。0008 の時点の内訳は列の確認 55・service_role の表の権限 9・関数の EXECUTE 6。内訳は `scripts/local-seed/README.md`）。陽性対照（`--positive-control`）は 55 checks
   - question_usage は service_role から読めないので、verify-rls はローカルの pg 接続で読む。書き込みもできる接続は「seed ユーザーの回数の行の削除」と「rollback で終わるトランザクション」の 2 つだけに使う。テストの前・回数のテストの最初と finally で seed ユーザーの行を消す
   - RAG の陽性対照は `scripts/local-seed/positive-control/`（ローカル専用・127.0.0.1:54322 だけ）。project_chunks の「client select own」を A（`using (true)`）にすると 32 FAIL、B（支払いの条件を外す）にすると 25 FAIL。`restore.sql` で戻すと qual が元と文字まで同じになり、全部 PASS に戻る（件数は 0007 の時点で測ったもの）。手順は `scripts/local-seed/README.md`
   - 回数制限の陽性対照 C は同じフォルダの `break-c.sql`（上限の where を外す）・`restore-c.sql`・`prosrc-c.sql`。6 FAIL / 416 PASS → 戻して 422 PASS
-- CI（`.github/workflows/verify-rls.yml`・PR #14）：main への PR ごとに、GitHub Actions が手元と同じローカルの Supabase を立ち上げ、seed と verify-rls（510 項目）を流す
+- CI（`.github/workflows/verify-rls.yml`・PR #14）：main への PR ごとに、GitHub Actions が手元と同じローカルの Supabase を立ち上げ、seed と verify-rls（518 項目）を流す
   - verify-rls は main の必須チェック（ルールセット）。FAIL があるとマージできない。main へは直接 push できないので、ブランチと PR で入れる
   - 陽性対照：projects をわざと authenticated 全員に見えるようにした PR（#15）は PASS 410 / FAIL 12 で止まり、マージできないことを確認した。マージせずに閉じ、ブランチも削除済み
 - PDF からの回答（0009・PR #17）：0009 の本番適用は 2026-11-22・PR #17 は 2026-11-22 にマージ済み
@@ -254,4 +256,9 @@ Stripe は案件ごとの請求（1案件1請求・usd）だけ。月額・分�
   - ローカルで確認済み（2026-12-05）：PRE（current_user 合格・表示だけ）→ PROBE は当てる前なので all_ok = false → `migration up` → POST（ok はすべて true・指紋 81〜85 は PRE と同じ）・PROBE（all_ok = true）→ ファイル全体の rollback は最初の止める文で止まる → rollback [LOCAL] → PRE（最初の PRE と全行同じ）→ もう一度 [LOCAL] は「0012 is not applied」で止まる → repair → 当て直す → [PRODUCTION] で戻すと PRE の違いは 21〜23 行（service_role の X が無い）だけ → repair → 当て直して POST は最初と全行同じ・PROBE 合格。`db reset` → seed → 510 PASS / 0 FAIL。陽性対照（rollback [LOCAL] の状態）は 463 PASS / 47 FAIL（足した 28 のうち 26・RPC の 19・OpenAPI の RPC 一覧 2。`Content-Profile: private` の 2 つは API の設定を見るので PASS のまま）→ 当て直して 510 PASS / 0 FAIL
   - rollback の [LOCAL] / [PRODUCTION] の違いは、service_role に EXECUTE を戻すかだけ。ローカルの service_role の X は migration ではなく初期の default privileges で付いたもの。本番は無い見込みなので、当てる前に [PRE] の 21〜23 行で確かめ、あれば [LOCAL] を使う
   - 本番は未適用（0011 は適用済み）。当てる前に [PRE] の 21〜23 行（service_role の X）を見て、戻し方の節を決める
+- ビューの見張り（ブランチ `test/verify-views-security-invoker`・migration なし）：
+  - 調査（2026-12-06・ローカル）：`scripts/local-seed/reports/view-probe.md`（git 無視）。本番で流す読むだけの SELECT もここにある
+  - ふつうのビューを grant すると、お客様 A に B社の案件が見え、anon キーだけでも `/rest/v1` から全件読めた。`security_invoker = true` で自社だけ・anon は 42501 に戻る。マテリアライズドビューは security_invoker を付けられず、grant すれば全件
+  - verify-rls に `runViewGuards()`（8 checks）を足した：見張り 2・陽性対照 2（rollback）・漏れの実証 4（rollback）。518 PASS / 0 FAIL
+  - 実物の陽性対照（ローカル）：security_invoker の無いビューと anon に grant したマテリアライズドビューを置くと 515 PASS / 3 FAIL（見張り 2 件と、もとからある `tables and views in public`。後者は名前の一覧を見るだけで、マテリアライズドビューには反応しない）→ drop して 518 PASS / 0 FAIL
 - 開発モードで `Date.now()` の Blocking Route 警告が残っているが、`pnpm build` は成功する

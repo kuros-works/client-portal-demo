@@ -84,7 +84,7 @@ node scripts/local-seed/verify-rls.mjs
 - FAIL が出ても、RLS や migrations は直さない。報告だけ。
 - 結果は `scripts/local-seed/reports/verify-rls-latest.md` に保存される（git 無視。キー・パスワード・トークンは書かない）。
 - 終了コードは、FAIL があれば 1。
-- 全部で 510 checks（0012 の前は 482、0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
+- 全部で 518 checks（ビューの見張りの前は 510、0012 の前は 482、0011 の前は 467、0010 の前は 459、0009 の前は 422、0008 の前は 384、0007 の前は 279）。
 
 ### RAG（0007）の確認
 
@@ -154,6 +154,19 @@ Migration 0012 moves `is_admin()`, `is_org_member(uuid)` and `is_org_owner(uuid)
 - **How it is checked**: the three functions exist only in `private` (3), the schema owner and no grantee other than the owner (2), no `USAGE` for `anon` / `authenticated` / `service_role` (3), each function's `proacl`, owner / security definer / `search_path` and `EXECUTE` for the three roles (15), 16 policies depend on `private` functions and show `private.` (2), a call by name as `authenticated` fails with `42501` (1, rolled back), and `Content-Profile: private` gives `406 PGRST106` for anon and client-a (2). The 19 existing RPC checks for the helpers (anon, the three clients, admin) now expect `404 PGRST202`.
 - **Positive control**: after the `[LOCAL]` section of `supabase/sql/0012_rollback.sql`, 47 checks FAIL (463 PASS / 47 FAIL, checked on 2026-12-05): 26 of the 28 new checks, the 19 RPC checks and the 2 OpenAPI RPC lists. The two `Content-Profile` checks still PASS, because they check the API config, not 0012. Re-apply 0012 and all 510 PASS.
 - The same checks for the SQL Editor are in `supabase/sql/0012_verify.sql` (`[PRE]` / `[POST]` / `[PROBE]`).
+
+### Views and materialized views (8 checks)
+
+A plain view runs with its owner's rights. Here the owner is `postgres`, which has `rolbypassrls = true`, so a view over `projects` skips RLS. Once it is granted, client-a sees company B's projects, and with an `anon` grant anyone with the anon key can read every row through `/rest/v1`. There are no views today; this guards the next one.
+
+- **Create views `with (security_invoker = true)`.** The view then runs as the caller, and RLS applies as if the caller read the table directly.
+- **Never grant a materialized view to `anon` / `authenticated` (or `PUBLIC`).** A materialized view cannot have `security_invoker` (`22023 unrecognized parameter`), and its rows are fixed at refresh time, so RLS never applies.
+- **0011 does not cover every case.** It only changes the defaults for objects `postgres` creates in `public`. A view created by `supabase_admin` in `public`, or by `postgres` in `storage`, gets every privilege for `anon` / `authenticated` at once (`storage` is not exposed through the API).
+- **How it is checked** (`runViewGuards()`):
+  - watch (2): in `public` and `graphql_public` (the `[api] schemas`), skipping objects owned by an extension, there is no view whose `security_invoker` is not true, and no materialized view that `anon`, `authenticated` or `PUBLIC` can `SELECT`. `reloptions` keeps the value as written (`on`, `1`, `yes`…), so it is read with `::boolean`
+  - control (2, rolled back): a throwaway view without `security_invoker` and a materialized view granted to `authenticated` are both flagged by the same SQL
+  - leak demo (4, rolled back): a granted plain view shows client-a every company's rows and anon every row; after `security_invoker = true`, client-a sees only company A and anon gets `42501`
+- **Positive control** (2026-12-06, local, then dropped): with a real view without `security_invoker` and a materialized view granted to `anon`, the run was 515 PASS / 3 FAIL: the 2 watch checks and the existing `tables and views in public` check, which compares names only and does not see materialized views. After dropping them, 518 PASS.
 
 ### 列の読み取り（SELECT）の確認
 
