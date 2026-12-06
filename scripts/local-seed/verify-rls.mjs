@@ -1863,6 +1863,128 @@ async function runPrivateSchema() {
   }
 }
 
+// 7. ビュー・マテリアライズドビュー：API に出るスキーマに、RLS を飛ばすものを置かない
+//    ふつうのビューは持ち主（rolbypassrls のある owner）の権限で動くので、grant すると全社の行が見える。
+//    ビューは security_invoker が true であること。reloptions には書いたままの文字（on・1・yes など）が入るので、
+//    ::boolean で読む（alter view が受け付けたのと同じ規則）。
+//    マテリアライズドビューには security_invoker を付けられない（22023）ので、anon・authenticated・PUBLIC に SELECT を与えない。
+//    拡張が持ち主のものは除く
+const API_SCHEMAS = deepFreeze(["public", "graphql_public"]); // config.toml の [api] schemas と同じ
+const VIEW_PROBE = "public._verify_rls_view_v";
+const MATVIEW_PROBE = "public._verify_rls_view_mv";
+const VIEW_GUARD_SQL = `
+  select n.nspname || '.' || c.relname as name,
+         case c.relkind when 'v' then 'view' else 'matview' end as kind
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('v', 'm')
+    and n.nspname = any($1::text[])
+    and not exists (select 1 from pg_depend d
+                    where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
+    and case c.relkind
+          when 'v' then not coalesce((select bool_or(split_part(o, '=', 2)::boolean)
+                                      from unnest(c.reloptions) o
+                                      where split_part(o, '=', 1) = 'security_invoker'), false)
+          else has_table_privilege('anon', c.oid, 'SELECT')
+            or has_table_privilege('authenticated', c.oid, 'SELECT')
+            or exists (select 1 from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
+                       where a.grantee = 0 and a.privilege_type = 'SELECT')
+        end
+  order by 1`;
+const COUNT_BY_ORG_SQL = (rel) =>
+  `select organization_id, count(*)::int as n from ${rel} group by 1`;
+
+async function runViewGuards() {
+  const group = "views";
+  const namesOf = (rows, kind) => rows.filter((r) => r.kind === kind).map((r) => r.name);
+  const fail = (op, expect, e) => record(group, op, expect, `error: ${String(e.message).slice(0, 70)}`, false);
+
+  // 1. 今の DB の見張り
+  const opView = "[views] views in API schemas (public, graphql_public) without security_invoker = true";
+  const opMatview = "[views] materialized views in API schemas readable by anon / authenticated / PUBLIC";
+  try {
+    const rows = await queryLocalDb(VIEW_GUARD_SQL, [[...API_SCHEMAS]]);
+    for (const [op, kind] of [[opView, "view"], [opMatview, "matview"]]) {
+      const names = namesOf(rows, kind);
+      record(group, op, "none", names.join(", ") || "none", names.length === 0);
+    }
+  } catch (e) {
+    fail("[views] check views in API schemas (local Postgres)", "query succeeds", e);
+  }
+
+  // 2. 陽性対照：わざと作ったものを、1 と同じ SQL が検知するか（rollback）
+  try {
+    await inRolledBackTransaction(async (client) => {
+      await client.query(`create view ${VIEW_PROBE} as select id, organization_id from public.projects`);
+      await client.query(`create materialized view ${MATVIEW_PROBE} as select id, organization_id from public.projects`);
+      await client.query(`grant select on ${MATVIEW_PROBE} to authenticated`);
+      const { rows } = await client.query(VIEW_GUARD_SQL, [[...API_SCHEMAS]]);
+      for (const [op, kind, name] of [
+        ["[views] control: a view without security_invoker is flagged (rolled back)", "view", VIEW_PROBE],
+        ["[views] control: a matview granted to authenticated is flagged (rolled back)", "matview", MATVIEW_PROBE],
+      ]) {
+        const names = namesOf(rows, kind);
+        record(group, op, `flagged: ${name}`, names.join(", ") || "none", names.includes(name));
+      }
+    });
+  } catch (e) {
+    fail("[views] control: flag a view and a matview (rolled back)", "query succeeds", e);
+  }
+
+  // 3. 漏れの実証：ふつうのビューを grant すると RLS を通らない。security_invoker = true で元に戻る（rollback）
+  const orgLabel = (id) => (id === orgIds.a ? "A" : id === orgIds.b ? "B" : "other");
+  const countText = (rows) => {
+    const m = {};
+    for (const r of rows) m[orgLabel(r.organization_id)] = (m[orgLabel(r.organization_id)] ?? 0) + r.n;
+    return Object.keys(m).sort().map((k) => `${k}=${m[k]}`).join(", ") || "0 rows";
+  };
+  try {
+    await inRolledBackTransaction(async (client) => {
+      // savepoint の中で role と claims を入れて読み、必ず savepoint まで戻す（role・claims も戻る）
+      const readAs = async (role, sub) => {
+        await client.query("savepoint view_probe");
+        try {
+          await client.query(`set local role ${role}`);
+          if (sub) {
+            await client.query("select set_config('request.jwt.claims', $1, true)",
+              [JSON.stringify({ sub, role: "authenticated" })]);
+          }
+          return { rows: (await client.query(COUNT_BY_ORG_SQL(VIEW_PROBE))).rows };
+        } catch (e) {
+          return { error: e };
+        } finally {
+          await client.query("rollback to savepoint view_probe");
+        }
+      };
+      const show = (r) => (r.error ? `error ${r.error.code}: ${String(r.error.message).slice(0, 60)}` : countText(r.rows));
+
+      const { rows: all } = await client.query(COUNT_BY_ORG_SQL("public.projects")); // 持ち主として全件
+      const allText = countText(all);
+      const ownText = countText(all.filter((r) => r.organization_id === orgIds.a));
+      const hasOtherOrg = all.some((r) => r.organization_id !== orgIds.a);
+
+      await client.query(`create view ${VIEW_PROBE} as select id, organization_id, name, status from public.projects`);
+      await client.query(`grant select on ${VIEW_PROBE} to authenticated, anon`);
+      let r = await readAs("authenticated", ids.a);
+      record("client-a", "[views] leak: a granted view without security_invoker shows other companies' rows (rolled back)",
+        `all rows (${allText})`, show(r), !r.error && hasOtherOrg && countText(r.rows) === allText);
+      r = await readAs("anon", null);
+      record("anon", "[views] leak: a granted view without security_invoker shows every row (rolled back)",
+        `all rows (${allText})`, show(r), !r.error && countText(r.rows) === allText);
+
+      await client.query(`alter view ${VIEW_PROBE} set (security_invoker = true)`);
+      r = await readAs("authenticated", ids.a);
+      record("client-a", "[views] fixed: the same view with security_invoker = true shows own company only (rolled back)",
+        `own rows only (${ownText})`, show(r), !r.error && countText(r.rows) === ownText);
+      r = await readAs("anon", null);
+      record("anon", "[views] fixed: the same view with security_invoker = true is denied (rolled back)",
+        "error 42501", show(r), r.error?.code === "42501");
+    });
+  } catch (e) {
+    fail("[views] leak demo with a throwaway view (rolled back)", "query succeeds", e);
+  }
+}
+
 // --positive-control[=table.column]：期待値の写しから 1 列を抜き、存在しない列を 1 つ足して、
 // 列の確認が FAIL を出せることを確かめる。本物の期待値（EXPECTED_READABLE_COLUMNS）は変えない
 function parseControlArg(argv) {
@@ -2022,6 +2144,7 @@ async function main() {
   await runFunctionPrivileges();
   await runDefaultPrivileges();
   await runPrivateSchema();
+  await runViewGuards();
   await runRpcList();
   await runCleanupCheck(initial);
 
