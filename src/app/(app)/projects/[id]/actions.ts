@@ -80,6 +80,7 @@ export async function createCheckoutSession(
       locale: "en",
       // 非同期の支払い方法（銀行振込など）は Webhook が拾えないので、カードだけにする
       allowed_payment_method_types: ["card"],
+      adaptive_pricing: { enabled: false },
       line_items: [
         {
           quantity: 1,
