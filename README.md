@@ -1,4 +1,5 @@
 # Client Portal
+日本語版：[README.ja.md](README.ja.md)
 
 [![verify-rls](https://github.com/kuros-works/client-portal-demo/actions/workflows/verify-rls.yml/badge.svg)](https://github.com/kuros-works/client-portal-demo/actions/workflows/verify-rls.yml)
 
